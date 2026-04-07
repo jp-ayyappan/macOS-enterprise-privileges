@@ -20,6 +20,7 @@
 #import "MTReasonAccessoryController.h"
 #import "MTLocalNotification.h"
 #import "Constants.h"
+#import <objc/runtime.h>
 
 @interface AppDelegate ()
 @property (nonatomic, strong, readwrite) NSWindowController *settingsWindowController;
@@ -224,6 +225,27 @@ extern void CoreDockSendNotification(CFStringRef, void*);
             NSButton *requestButton = [_alert addButtonWithTitle:NSLocalizedString(@"requestButton", nil)];
             [requestButton bind:NSEnabledBinding toObject:self withKeyPath:@"self.enableRequestButton" options:nil];
             [requestButton setHasDestructiveAction:YES];
+            // Allow Tab to land on this button even while it is disabled (e.g. before
+            // the reason field meets the minimum length). The button still won't fire
+            // its action while disabled — this only affects keyboard focus traversal.
+            //
+            // Build the subclass from [requestButton class] rather than NSButton
+            // directly: NSAlert may return a private NSButton subclass, and
+            // object_setClass requires the new class to be a subclass of the
+            // instance's actual concrete class.
+            static Class sMTTabAccessibleButtonClass = Nil;
+            static dispatch_once_t sOnceToken;
+            dispatch_once(&sOnceToken, ^{
+                Class base = [requestButton class];
+                sMTTabAccessibleButtonClass = objc_allocateClassPair(base, "MTTabAccessibleButton", 0);
+                if (sMTTabAccessibleButtonClass) {
+                    IMP yesIMP = imp_implementationWithBlock(^BOOL(__unused id _self) { return YES; });
+                    class_addMethod(sMTTabAccessibleButtonClass, @selector(canBecomeKeyView), yesIMP, "c@:");
+                    class_addMethod(sMTTabAccessibleButtonClass, @selector(acceptsFirstResponder), yesIMP, "c@:");
+                    objc_registerClassPair(sMTTabAccessibleButtonClass);
+                }
+            });
+            if (sMTTabAccessibleButtonClass) { object_setClass(requestButton, sMTTabAccessibleButtonClass); }
             
             if ([_privilegesApp reasonRequired]) {
 
@@ -268,7 +290,7 @@ extern void CoreDockSendNotification(CFStringRef, void*);
         }
         
         if (![_privilegesApp hideSettingsButton]) { [_alert addButtonWithTitle:NSLocalizedString(@"settingsButton", nil)]; }
-        NSButton *cancelButton = [_alert addButtonWithTitle:NSLocalizedString(@"cancelButton", nil)];
+        [_alert addButtonWithTitle:NSLocalizedString(@"cancelButton", nil)];
         [_alert setAlertStyle:NSAlertStyleInformational];
         if (![[NSWorkspace sharedWorkspace] isVoiceOverEnabled] && ![_privilegesApp hideHelpButton]) { [_alert setShowsHelp:YES]; }
         [_alert setDelegate:self];
@@ -287,8 +309,7 @@ extern void CoreDockSendNotification(CFStringRef, void*);
                                                             )
             ];
             
-            // make sure the text field is selected
-            [cancelButton setRefusesFirstResponder:YES];
+            // Keep the accessory view laid out correctly; tab navigation to buttons is still allowed.
         }
     }
 
@@ -303,6 +324,10 @@ extern void CoreDockSendNotification(CFStringRef, void*);
     [transparentDummyWindow setAlphaValue:0];
     [transparentDummyWindow setReleasedWhenClosed:NO];
     [transparentDummyWindow center];
+    // Ensure the alert's own sheet window recalculates its tab (key view) loop so
+    // all controls — including the reason text field and alert buttons — are reachable
+    // via Tab. This must target [_alert window], not the transparent parent window.
+    [[_alert window] setAutorecalculatesKeyViewLoop:YES];
 
     [_alert beginSheetModalForWindow:transparentDummyWindow
                    completionHandler:^(NSModalResponse returnCode) {
